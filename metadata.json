@@ -1,0 +1,8 @@
+{
+  "uuid": "superwheel@jamir-boop.github.io",
+  "name": "Superwheel",
+  "description": "Adjust volume anywhere with Super and the mouse wheel.",
+  "shell-version": ["48"],
+  "settings-schema": "org.gnome.shell.extensions.superwheel",
+  "url": "https://github.com/Jamir-boop/superwheel"
+}

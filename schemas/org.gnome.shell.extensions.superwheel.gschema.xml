@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.superwheel" path="/org/gnome/shell/extensions/superwheel/">
+    <key name="volume-step" type="u">
+      <range min="1" max="20"/>
+      <default>5</default>
+      <summary>Volume step</summary>
+      <description>Percentage points changed by each wheel notch.</description>
+    </key>
+    <key name="show-osd" type="b">
+      <default>true</default>
+      <summary>Show the volume indicator</summary>
+    </key>
+    <key name="invert-scroll" type="b">
+      <default>false</default>
+      <summary>Reverse the scroll direction</summary>
+    </key>
+  </schema>
+</schemalist>
