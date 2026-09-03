@@ -1,16 +1,29 @@
 UUID := superwheel@jamir-boop.github.io
 ZIP := $(UUID).shell-extension.zip
 HELPER := superwheel-helper
+WINDOW_HELPER := superwheel-window-helper
+WINDOW_AUTOSTART := superwheel-window-helper.desktop
 
-.PHONY: check pack install clean
+.PHONY: check check-window-actions configure-window-actions pack install install-window-actions install-all clean
 
 $(HELPER): helper.c
 	$(CC) -O2 -Wall -Wextra -o $@ $< $$(pkg-config --cflags --libs x11)
+
+$(WINDOW_HELPER): window-helper.c
+	$(CC) -O2 -Wall -Wextra -o $@ $< \
+		$$(pkg-config --cflags --libs x11) -l:libXtst.so.6
 
 check: $(HELPER)
 	glib-compile-schemas --strict --dry-run schemas
 	node --check extension.js
 	node --check prefs.js
+
+check-window-actions: $(WINDOW_HELPER)
+	./$(WINDOW_HELPER) --check
+
+configure-window-actions:
+	gsettings set org.gnome.desktop.wm.preferences mouse-button-modifier disabled
+	gsettings set org.gnome.desktop.wm.preferences resize-with-right-button false
 
 pack: check
 	gnome-extensions pack --force --out-dir=. \
@@ -20,5 +33,12 @@ pack: check
 install: pack
 	gnome-extensions install --force $(ZIP)
 
+install-window-actions: $(WINDOW_HELPER) configure-window-actions
+	install -Dm755 $(WINDOW_HELPER) $(HOME)/.local/bin/$(WINDOW_HELPER)
+	install -Dm644 $(WINDOW_AUTOSTART) \
+		$(HOME)/.config/autostart/$(WINDOW_AUTOSTART)
+
+install-all: install install-window-actions
+
 clean:
-	rm -f $(HELPER) $(ZIP)
+	rm -f $(HELPER) $(WINDOW_HELPER) $(ZIP)
