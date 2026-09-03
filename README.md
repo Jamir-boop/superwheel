@@ -3,7 +3,8 @@
 Hold **Super** and scroll anywhere to change the default output volume. A tiny
 persistent X11 helper captures the wheel, while GNOME Shell changes the volume
 and shows its native OSD. No command is started per wheel notch. The included
-stylesheet keeps the OSD bar visible and 8 pixels thick.
+stylesheet keeps the OSD bar visible and 8 pixels thick. When an MPRIS player
+is available, the OSD also shows its track details and media controls.
 
 An optional local X11 companion adds these window actions:
 
@@ -11,6 +12,9 @@ An optional local X11 companion adds these window actions:
 - **Super**+left double-click toggles maximize and restore.
 - **Super**+middle-click closes the pointed window.
 - **Super**+right-click opens the window menu. It does not resize.
+
+GNOME window menus omit Move, Resize, visible-workspace, and workspace/monitor
+transfer actions. Their keyboard shortcuts continue to work.
 
 The double-click interval is 400 ms, and the click/drag threshold is 8 pixels.
 

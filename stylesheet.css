@@ -3,3 +3,57 @@
     height: 8px;
     -barlevel-height: 8px;
 }
+
+.osd-window .superwheel-volume-row {
+    width: 320px;
+}
+
+.osd-window .superwheel-media {
+    width: 320px;
+    margin: 0;
+    padding: 8px 0 0;
+    font-size: 0.85em;
+    border-top: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 0;
+    background-color: transparent;
+}
+
+.osd-window .superwheel-media .message-box {
+    margin: 0;
+    padding: 0;
+}
+
+.osd-window .superwheel-media .message-content,
+.osd-window .superwheel-media .superwheel-title-bin,
+.osd-window .superwheel-media .message-title {
+    width: 145px;
+}
+
+.osd-window .superwheel-media .message-header-content {
+    min-height: 0;
+    padding-bottom: 2px;
+}
+
+.osd-window .superwheel-media .message-source-icon {
+    icon-size: 12px;
+}
+
+.osd-window .superwheel-media .superwheel-title-fade {
+    width: 18px;
+    background-gradient-direction: horizontal;
+    background-gradient-start: transparent;
+    background-gradient-end: rgba(0, 0, 0, 0.95);
+}
+
+.osd-window .superwheel-media .message-icon {
+    icon-size: 34px;
+}
+
+.osd-window .superwheel-media .message-media-control {
+    margin: 0;
+    padding: 4px;
+}
+
+.osd-window .superwheel-media .message-media-control StIcon {
+    icon-size: 16px;
+}

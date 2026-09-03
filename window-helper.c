@@ -218,6 +218,7 @@ static void handle_button_press(const XButtonEvent *button)
     } else if (button->button == Button2) {
         send_message(client, net_close_window, button->time, 1, 0, 0, 0);
     } else if (button->button == Button3) {
+        XUngrabPointer(display, button->time);
         send_message(client, gtk_show_window_menu,
                      0, button->x_root, button->y_root, 0, 0);
     }
