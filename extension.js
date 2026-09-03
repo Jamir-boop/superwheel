@@ -18,41 +18,96 @@ const VOLUME_ICONS = [
 
 export default class SuperwheelExtension extends Extension {
     enable() {
+        this._enabled = true;
         this._settings = this.getSettings();
         this._soundSettings = new Gio.Settings({schema_id: 'org.gnome.desktop.sound'});
         this._control = getMixerControl();
 
-        this._overlayHandlerId = GObject.signal_handler_find(global.display, {
-            signalId: 'overlay-key',
-        });
-        this._overlaySignalId = global.display.connect_after('overlay-key', () =>
-            this._releaseOverlayKey());
+        this._overlaySignalId = GObject.signal_lookup(
+            'overlay-key', global.display.constructor.$gtype);
+        this._overlayHookId = GObject.signal_add_emission_hook(
+            this._overlaySignalId, 0, () => {
+                if (this._overlayBlocked && !this._overlayReleaseId) {
+                    this._overlayReleaseId = GLib.idle_add(
+                        GLib.PRIORITY_DEFAULT_IDLE, () => {
+                            this._overlayReleaseId = 0;
+                            this._releaseOverlayKey();
+                            return GLib.SOURCE_REMOVE;
+                        });
+                }
+                return true;
+            });
 
-        this._cancellable = new Gio.Cancellable();
-        this._process = Gio.Subprocess.new(
-            [this.dir.get_child('superwheel-helper').get_path()],
-            Gio.SubprocessFlags.STDOUT_PIPE);
-        this._stream = new Gio.DataInputStream({
-            base_stream: this._process.get_stdout_pipe(),
+        this._startHelper();
+    }
+
+    disable() {
+        this._enabled = false;
+        this._releaseOverlayKey();
+        if (this._overlayHookId)
+            GObject.signal_remove_emission_hook(
+                this._overlaySignalId, this._overlayHookId);
+        if (this._helperRestartId)
+            GLib.Source.remove(this._helperRestartId);
+        const process = this._process;
+        this._process = null;
+        this._stream = null;
+        this._cancellable?.cancel();
+        process?.force_exit();
+
+        this._overlaySignalId = 0;
+        this._overlayHookId = 0;
+        this._helperRestartId = 0;
+        this._cancellable = null;
+        this._control = null;
+        this._soundSettings = null;
+        this._settings = null;
+    }
+
+    _startHelper() {
+        try {
+            this._cancellable = new Gio.Cancellable();
+            this._process = Gio.Subprocess.new(
+                [this.dir.get_child('superwheel-helper').get_path()],
+                Gio.SubprocessFlags.STDOUT_PIPE);
+            this._stream = new Gio.DataInputStream({
+                base_stream: this._process.get_stdout_pipe(),
+            });
+        } catch (error) {
+            this.getLogger().error(error);
+            this._scheduleHelperRestart();
+            return;
+        }
+
+        const process = this._process;
+        process.wait_async(null, (source, result) => {
+            try {
+                source.wait_finish(result);
+            } catch (error) {
+                this.getLogger().error(error);
+            }
+            if (process !== this._process)
+                return;
+
+            this._cancellable?.cancel();
+            this._cancellable = null;
+            this._process = null;
+            this._stream = null;
+            this._scheduleHelperRestart();
         });
         this._readDirection();
     }
 
-    disable() {
-        this._releaseOverlayKey();
-        if (this._overlaySignalId)
-            global.display.disconnect(this._overlaySignalId);
-        this._cancellable?.cancel();
-        this._process?.force_exit();
+    _scheduleHelperRestart() {
+        if (!this._enabled || this._helperRestartId)
+            return;
 
-        this._overlaySignalId = 0;
-        this._overlayHandlerId = 0;
-        this._cancellable = null;
-        this._process = null;
-        this._stream = null;
-        this._control = null;
-        this._soundSettings = null;
-        this._settings = null;
+        this._helperRestartId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1000, () => {
+            this._helperRestartId = 0;
+            if (this._enabled)
+                this._startHelper();
+            return GLib.SOURCE_REMOVE;
+        });
     }
 
     _readDirection() {
@@ -61,35 +116,40 @@ export default class SuperwheelExtension extends Extension {
             (source, result) => {
                 try {
                     const [line] = source.read_line_finish_utf8(result);
-                    if (source !== this._stream || line === null)
+                    if (stream !== this._stream || line === null)
                         return;
                     const direction = Number(line);
                     if (direction === 1 || direction === -1) {
                         try {
                             const invert = this._settings.get_boolean('invert-scroll');
-                            this._changeVolume(invert ? -direction : direction);
                             this._suppressOverlayKey();
+                            this._changeVolume(invert ? -direction : direction);
                         } catch (error) {
                             this.getLogger().error(error);
                         }
                     }
                     this._readDirection();
                 } catch (error) {
-                    if (!error.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+                    if (!error.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED)) {
                         this.getLogger().error(error);
+                        this._process?.force_exit();
+                    }
                 }
             });
     }
 
     _suppressOverlayKey() {
-        if (!this._overlayBlocked && this._overlayHandlerId) {
-            GObject.signal_handler_block(global.display, this._overlayHandlerId);
+        if (!this._overlayBlocked) {
+            GObject.signal_handlers_block_matched(
+                global.display, GObject.SignalMatchType.ID,
+                this._overlaySignalId, 0, null, null, null);
             this._overlayBlocked = true;
         }
 
         if (this._overlayTimeoutId)
             GLib.Source.remove(this._overlayTimeoutId);
         this._overlayTimeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 5000, () => {
+            this._overlayTimeoutId = 0;
             this._releaseOverlayKey();
             return GLib.SOURCE_REMOVE;
         });
@@ -98,9 +158,15 @@ export default class SuperwheelExtension extends Extension {
     _releaseOverlayKey() {
         if (this._overlayTimeoutId)
             GLib.Source.remove(this._overlayTimeoutId);
-        if (this._overlayBlocked && this._overlayHandlerId)
-            GObject.signal_handler_unblock(global.display, this._overlayHandlerId);
+        if (this._overlayReleaseId)
+            GLib.Source.remove(this._overlayReleaseId);
+        if (this._overlayBlocked) {
+            GObject.signal_handlers_unblock_matched(
+                global.display, GObject.SignalMatchType.ID,
+                this._overlaySignalId, 0, null, null, null);
+        }
         this._overlayTimeoutId = 0;
+        this._overlayReleaseId = 0;
         this._overlayBlocked = false;
     }
 

@@ -1,0 +1,5 @@
+.osd-window .level {
+    min-width: 160px;
+    height: 8px;
+    -barlevel-height: 8px;
+}

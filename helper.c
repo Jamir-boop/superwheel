@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <X11/Xlib.h>
+#include <signal.h>
 #include <stdio.h>
 
 int main(void) {
@@ -26,11 +27,16 @@ int main(void) {
     }
     XSync(display, False);
     setvbuf(stdout, NULL, _IONBF, 0);
+    signal(SIGPIPE, SIG_IGN);
 
     for (;;) {
         XEvent event;
         XNextEvent(display, &event);
-        if (event.type == ButtonPress)
-            printf("%d\n", event.xbutton.button == Button4 ? 1 : -1);
+        if (event.type == ButtonPress &&
+            printf("%d\n", event.xbutton.button == Button4 ? 1 : -1) < 0)
+            break;
     }
+
+    XCloseDisplay(display);
+    return 1;
 }
