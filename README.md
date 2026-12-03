@@ -14,7 +14,10 @@ An optional local X11 companion adds these window actions:
 - **Super**+right-click opens the window menu. It does not resize.
 
 GNOME window menus omit Move, Resize, visible-workspace, and workspace/monitor
-transfer actions. Their keyboard shortcuts continue to work.
+transfer actions. Their keyboard shortcuts continue to work. The menus add a
+**Maximize Vertically** toggle after Maximize. It centers the window in the
+current monitor's usable work area before it maximizes vertically. When Tiling
+Shell is enabled, its "Move to … tile" actions are hidden; its layout buttons stay.
 
 The double-click interval is 400 ms, and the click/drag threshold is 8 pixels.
 

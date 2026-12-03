@@ -4,6 +4,7 @@ import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
+import Meta from 'gi://Meta';
 import Pango from 'gi://Pango';
 import St from 'gi://St';
 import {domain} from 'gettext';
@@ -14,11 +15,13 @@ import {
 } from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as MessageList from 'resource:///org/gnome/shell/ui/messageList.js';
+import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {getMixerControl} from 'resource:///org/gnome/shell/ui/status/volume.js';
 import * as WindowMenu from 'resource:///org/gnome/shell/ui/windowMenu.js';
 
 const MEDIA_HIDE_TIMEOUT = 1500;
 const {gettext: shellGettext} = domain('gnome-shell');
+const {gettext: tilingShellGettext} = domain('tilingshell');
 
 const HIDDEN_WINDOW_MENU_ACTIONS = new Set([
     'Move',
@@ -34,6 +37,14 @@ const HIDDEN_WINDOW_MENU_ACTIONS = new Set([
     'Move to Monitor Down',
 ].map(shellGettext));
 
+const MAXIMIZE_WINDOW_MENU_ACTIONS = new Set(['Maximize', 'Restore'].map(shellGettext));
+
+const TILING_SHELL_WINDOW_MENU_ACTIONS = [
+    'Move to best tile',
+    'Move to leftmost tile',
+    'Move to rightmost tile',
+];
+
 const VOLUME_ICONS = [
     'audio-volume-muted-symbolic',
     'audio-volume-low-symbolic',
@@ -41,6 +52,42 @@ const VOLUME_ICONS = [
     'audio-volume-high-symbolic',
     'audio-volume-overamplified-symbolic',
 ];
+
+function addMaximizeVertically(menu, window) {
+    const maximized = window.get_maximized();
+    if (!window.can_maximize() || maximized === Meta.MaximizeFlags.BOTH)
+        return;
+
+    const vertical = maximized === Meta.MaximizeFlags.VERTICAL;
+    const item = menu.addAction('Maximize Vertically', () => {
+        if (vertical)
+            window.unmaximize(Meta.MaximizeFlags.VERTICAL);
+        else {
+            const frame = window.get_frame_rect();
+            const workArea = window.get_work_area_current_monitor();
+            window.move_frame(true,
+                Math.round(workArea.x + (workArea.width - frame.width) / 2),
+                Math.round(workArea.y + (workArea.height - frame.height) / 2));
+            window.maximize(Meta.MaximizeFlags.VERTICAL);
+        }
+    });
+    if (vertical)
+        item.setOrnament(PopupMenu.Ornament.CHECK);
+}
+
+function hideTilingShellActions(menu) {
+    const labels = new Set(TILING_SHELL_WINDOW_MENU_ACTIONS.map(tilingShellGettext));
+    let previous = null;
+    for (const item of menu._getMenuItems()) {
+        if (item.get_children?.().some(child =>
+            child instanceof St.Label && labels.has(child.text))) {
+            item.hide();
+            if (previous instanceof PopupMenu.PopupSeparatorMenuItem)
+                previous.hide();
+        }
+        previous = item;
+    }
+}
 
 export default class SuperwheelExtension extends Extension {
     enable() {
@@ -52,7 +99,39 @@ export default class SuperwheelExtension extends Extension {
             ?._messageView?._mediaSource ?? null;
         this._mediaCards = new Map();
         this._mediaLayouts = new Map();
+        this._osdPositions = new Map();
+        this._showingOsd = false;
+        this._mediaRemovedId = this._mediaSource?.connect('player-removed',
+            (_source, player) => this._removeMediaPlayer(player)) ?? 0;
         this._injectionManager = new InjectionManager();
+        const extension = this;
+        this._injectionManager.overrideMethod(
+            Main.osdWindowManager,
+            'show',
+            originalMethod => function (...args) {
+                if (!extension._showingOsd) {
+                    extension._hideMedia();
+                    extension._clearMediaHide();
+                    for (const osd of [...extension._osdPositions.keys()]) {
+                        extension._restoreOsdPosition(osd);
+                        if (osd.visible && !osd._hideTimeoutId)
+                            osd.show();
+                    }
+                }
+                return originalMethod.apply(this, args);
+            });
+        let menuWindow = null;
+        this._injectionManager.overrideMethod(
+            WindowMenu.WindowMenuManager.prototype,
+            'showWindowMenuForWindow',
+            originalMethod => function (window, ...args) {
+                menuWindow = window;
+                try {
+                    return originalMethod.call(this, window, ...args);
+                } finally {
+                    menuWindow = null;
+                }
+            });
         this._injectionManager.overrideMethod(
             WindowMenu.WindowMenu.prototype,
             'addAction',
@@ -60,7 +139,16 @@ export default class SuperwheelExtension extends Extension {
                 const item = originalMethod.call(this, label, callback);
                 if (HIDDEN_WINDOW_MENU_ACTIONS.has(label))
                     item.hide();
+                else if (MAXIMIZE_WINDOW_MENU_ACTIONS.has(label) && menuWindow)
+                    addMaximizeVertically(this, menuWindow);
                 return item;
+            });
+        this._injectionManager.overrideMethod(
+            WindowMenu.WindowMenu.prototype,
+            'open',
+            originalMethod => function (animate) {
+                hideTilingShellActions(this);
+                return originalMethod.call(this, animate);
             });
 
         this._overlaySignalId = GObject.signal_lookup(
@@ -82,6 +170,9 @@ export default class SuperwheelExtension extends Extension {
 
     disable() {
         this._enabled = false;
+        if (this._mediaRemovedId)
+            this._mediaSource.disconnect(this._mediaRemovedId);
+        this._mediaRemovedId = 0;
         this._releaseOverlayKey();
         if (this._overlayHookId)
             GObject.signal_remove_emission_hook(
@@ -89,15 +180,16 @@ export default class SuperwheelExtension extends Extension {
         this._injectionManager?.clear();
         if (this._helperRestartId)
             GLib.Source.remove(this._helperRestartId);
-        if (this._mediaHideId)
-            GLib.Source.remove(this._mediaHideId);
-        for (const [osd, card] of [...this._mediaCards]) {
+        this._clearMediaHide();
+        for (const [osd, card] of [...this._mediaCards ?? []]) {
             if (osd.visible && !osd._hideTimeoutId)
                 osd.show();
             card.destroy();
         }
-        for (const [osd, layout] of this._mediaLayouts)
+        for (const [osd, layout] of this._mediaLayouts ?? [])
             this._restoreMediaLayout(osd, layout);
+        for (const osd of [...this._osdPositions?.keys() ?? []])
+            this._restoreOsdPosition(osd);
         const process = this._process;
         this._process = null;
         this._stream = null;
@@ -112,6 +204,8 @@ export default class SuperwheelExtension extends Extension {
         this._control = null;
         this._mediaCards = null;
         this._mediaLayouts = null;
+        this._osdPositions = null;
+        this._showingOsd = false;
         this._mediaSource = null;
         this._injectionManager = null;
         this._soundSettings = null;
@@ -251,8 +345,57 @@ export default class SuperwheelExtension extends Extension {
             ? 0
             : Math.max(1, Math.min(4, Math.ceil(3 * level)));
         const icon = new Gio.ThemedIcon({name: VOLUME_ICONS[iconIndex]});
-        Main.osdWindowManager.show(-1, icon, null, level, maximum / normalMax);
+        for (const osd of Main.osdWindowManager._osdWindows)
+            this._positionOsd(osd);
+        this._showingOsd = true;
+        try {
+            Main.osdWindowManager.show(-1, icon, null, level, maximum / normalMax);
+        } finally {
+            this._showingOsd = false;
+        }
         this._showMedia();
+    }
+
+    _positionOsd(osd) {
+        if (!osd?._hbox)
+            return;
+
+        if (!this._osdPositions.has(osd)) {
+            const position = {
+                xAlign: osd.x_align,
+                yAlign: osd.y_align,
+                hbox: osd._hbox,
+                hadTopClass: osd._hbox.has_style_class_name('superwheel-osd-top'),
+                visibleId: 0,
+                destroyId: 0,
+            };
+            this._osdPositions.set(osd, position);
+            position.visibleId = osd.connect('notify::visible', () => {
+                if (!osd.visible)
+                    this._restoreOsdPosition(osd);
+            });
+            position.destroyId = osd.connect('destroy', () =>
+                this._restoreOsdPosition(osd, false));
+        }
+        osd.x_align = Clutter.ActorAlign.CENTER;
+        osd.y_align = Clutter.ActorAlign.START;
+        osd._hbox.add_style_class_name('superwheel-osd-top');
+    }
+
+    _restoreOsdPosition(osd, restore = true) {
+        const position = this._osdPositions?.get(osd);
+        if (!position)
+            return;
+
+        this._osdPositions.delete(osd);
+        osd.disconnect(position.visibleId);
+        osd.disconnect(position.destroyId);
+        if (!restore)
+            return;
+        osd.x_align = position.xAlign;
+        osd.y_align = position.yAlign;
+        if (!position.hadTopClass)
+            position.hbox.remove_style_class_name('superwheel-osd-top');
     }
 
     _showMedia() {
@@ -310,6 +453,21 @@ export default class SuperwheelExtension extends Extension {
             card.hide();
     }
 
+    _removeMediaPlayer(player) {
+        for (const [osd, card] of [...this._mediaCards ?? []]) {
+            if (card._superwheelPlayer !== player)
+                continue;
+            card.destroy();
+            if (osd.visible && !osd._hideTimeoutId)
+                osd.show();
+        }
+        if (!this._mediaCards?.size)
+            this._clearMediaHide();
+        else if (!this._mediaHideId &&
+                 ![...this._mediaCards.values()].some(card => card.hover))
+            this._scheduleMediaHide();
+    }
+
     _createMediaCard(osd, player) {
         const card = new MessageList.Message(player.source);
         card._superwheelPlayer = player;
@@ -354,6 +512,8 @@ export default class SuperwheelExtension extends Extension {
 
         card.connect('clicked', () => player.raise());
         card.connect('notify::hover', () => {
+            if (!this._enabled)
+                return;
             if (card.hover)
                 this._holdMedia(osd);
             else if (card.mapped &&

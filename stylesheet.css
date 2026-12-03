@@ -1,3 +1,8 @@
+.osd-window.superwheel-osd-top {
+    margin-top: 4em;
+    margin-bottom: 0;
+}
+
 .osd-window .level {
     min-width: 160px;
     height: 8px;

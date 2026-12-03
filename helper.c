@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <X11/Xlib.h>
+#include <errno.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
+#include <unistd.h>
 
 int main(void) {
     Display *display = XOpenDisplay(NULL);
@@ -29,7 +32,21 @@ int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     signal(SIGPIPE, SIG_IGN);
 
+    struct pollfd fds[] = {
+        {.fd = ConnectionNumber(display), .events = POLLIN},
+        {.fd = STDOUT_FILENO},
+    };
     for (;;) {
+        if (poll(fds, 2, XPending(display) ? 0 : -1) < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if ((fds[0].revents | fds[1].revents) & (POLLERR | POLLHUP | POLLNVAL))
+            break;
+        if (!XPending(display))
+            continue;
+
         XEvent event;
         XNextEvent(display, &event);
         if (event.type == ButtonPress &&

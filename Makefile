@@ -17,6 +17,10 @@ check: $(HELPER)
 	glib-compile-schemas --strict --dry-run schemas
 	node --check extension.js
 	node --check prefs.js
+	node tests/media-lifecycle.cjs
+	node tests/window-menu.cjs
+	@task_test=$$(mktemp); trap 'rm -f "$$task_test"' EXIT; \
+		$(CC) -O2 -Wall -Wextra -o "$$task_test" tests/helper-lifecycle.c && "$$task_test"
 
 check-window-actions: $(WINDOW_HELPER)
 	./$(WINDOW_HELPER) --check
