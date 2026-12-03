@@ -273,10 +273,9 @@ int main(int argc, char **argv)
         fprintf(stderr, "Usage: %s [--check]\n", argv[0]);
         return 2;
     }
-    if (session && strcmp(session, "x11") != 0) {
-        fprintf(stderr, "superwheel-window-helper requires an X11 session\n");
-        return 1;
-    }
+    /* Wayland compositors own these actions; the extension runs them in-process. */
+    if (session && strcmp(session, "x11") != 0)
+        return 0;
 
     display = XOpenDisplay(NULL);
     if (!display) {

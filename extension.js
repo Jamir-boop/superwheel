@@ -20,8 +20,19 @@ import {getMixerControl} from 'resource:///org/gnome/shell/ui/status/volume.js';
 import * as WindowMenu from 'resource:///org/gnome/shell/ui/windowMenu.js';
 
 const MEDIA_HIDE_TIMEOUT = 1500;
+const DRAG_THRESHOLD = 8;
+const DOUBLE_CLICK_MS = 400;
+const GRAB_OP_KEYBOARD = 0x100;
+const GRAB_OP_DIRECTION = 0xf000;
 const {gettext: shellGettext} = domain('gnome-shell');
 const {gettext: tilingShellGettext} = domain('tilingshell');
+
+function isDoubleClick(first, next) {
+    return first !== null && first.window === next.window &&
+        next.time - first.time <= DOUBLE_CLICK_MS &&
+        Math.abs(next.x - first.x) <= DRAG_THRESHOLD &&
+        Math.abs(next.y - first.y) <= DRAG_THRESHOLD;
+}
 
 const HIDDEN_WINDOW_MENU_ACTIONS = new Set([
     'Move',
@@ -165,11 +176,144 @@ export default class SuperwheelExtension extends Extension {
                 }
                 return true;
             });
-        this._startHelper();
+        if (Meta.is_wayland_compositor())
+            this._enableWayland();
+        else
+            this._startHelper();
+    }
+
+    _enableWayland() {
+        this._prefs = new Gio.Settings({schema_id: 'org.gnome.desktop.wm.preferences'});
+        if (this._savedModifier === undefined) {
+            this._savedModifier = this._prefs.get_string('mouse-button-modifier');
+            this._savedResizeButton =
+                this._prefs.get_boolean('resize-with-right-button');
+        }
+        this._prefs.set_string('mouse-button-modifier', '<Super>');
+        this._prefs.set_boolean('resize-with-right-button', false);
+
+        this._press = null;
+        this._lastClick = null;
+        this._doubleClick = null;
+        this._grabBeginId = global.display.connect('grab-op-begin',
+            (_display, window, op) => {
+                if (this._enabled)
+                    this._onGrabBegin(window, op);
+            });
+        this._grabEndId = global.display.connect('grab-op-end',
+            (_display, window) => {
+                if (this._enabled)
+                    this._onGrabEnd(window);
+            });
+        this._scrollId = global.stage.connect('captured-event::scroll',
+            (_stage, event) => {
+                if (!this._enabled || !this._onScroll(event))
+                    return Clutter.EVENT_PROPAGATE;
+                return Clutter.EVENT_STOP;
+            });
+    }
+
+    _onScroll(event) {
+        const modifiers = global.display.compositor_modifiers;
+        if (!modifiers || (event.get_state() & modifiers) !== modifiers)
+            return false;
+
+        let direction = 0;
+        const scroll = event.get_scroll_direction();
+        if (scroll === Clutter.ScrollDirection.UP)
+            direction = 1;
+        else if (scroll === Clutter.ScrollDirection.DOWN)
+            direction = -1;
+        else if (scroll === Clutter.ScrollDirection.SMOOTH) {
+            const [, dy] = event.get_scroll_delta();
+            direction = dy < 0 ? 1 : dy > 0 ? -1 : 0;
+        }
+        if (!direction)
+            return false;
+
+        this._suppressOverlayKey();
+        this._changeVolume(this._settings.get_boolean('invert-scroll')
+            ? -direction
+            : direction);
+        return true;
+    }
+
+    _onGrabBegin(window, op) {
+        if (op & GRAB_OP_KEYBOARD)
+            return;
+
+        /* Ignore border and titlebar grabs; act only on Super+button grabs. */
+        const [x, y, mask] = global.get_pointer();
+        const modifiers = global.display.compositor_modifiers;
+        if (!modifiers || (mask & modifiers) !== modifiers)
+            return;
+
+        /* With Super held, a resize grab comes only from Super+middle
+           (right-button resize is off); close instead. */
+        if (op & GRAB_OP_DIRECTION) {
+            window.delete(global.get_current_time());
+            return;
+        }
+
+        const frame = window.get_frame_rect();
+        if (x < frame.x || x >= frame.x + frame.width ||
+            y < frame.y || y >= frame.y + frame.height)
+            return;
+
+        this._press = {window, x, y, time: GLib.get_monotonic_time() / 1000};
+        if (this._lastClick && isDoubleClick(this._lastClick, this._press))
+            this._doubleClick = window;
+        this._lastClick = null;
+    }
+
+    _onGrabEnd(window) {
+        const press = this._press;
+        this._press = null;
+        if (!press || press.window !== window)
+            return;
+
+        const [x, y] = global.get_pointer();
+        const moved = Math.abs(x - press.x) > DRAG_THRESHOLD ||
+            Math.abs(y - press.y) > DRAG_THRESHOLD;
+        if (this._doubleClick === window) {
+            this._doubleClick = null;
+            if (moved)
+                return;
+            if (window.get_maximized() === Meta.MaximizeFlags.BOTH)
+                window.unmaximize(Meta.MaximizeFlags.BOTH);
+            else if (window.can_maximize())
+                window.maximize(Meta.MaximizeFlags.BOTH);
+        } else if (!moved) {
+            this._lastClick = press;
+        }
+    }
+
+    _disableWayland() {
+        if (this._scrollId)
+            global.stage.disconnect(this._scrollId);
+        if (this._grabBeginId)
+            global.display.disconnect(this._grabBeginId);
+        if (this._grabEndId)
+            global.display.disconnect(this._grabEndId);
+        if (this._prefs) {
+            if (this._prefs.get_string('mouse-button-modifier') === '<Super>')
+                this._prefs.set_string('mouse-button-modifier', this._savedModifier);
+            if (!this._prefs.get_boolean('resize-with-right-button'))
+                this._prefs.set_boolean('resize-with-right-button', this._savedResizeButton);
+        }
+        this._scrollId = 0;
+        this._grabBeginId = 0;
+        this._grabEndId = 0;
+        this._press = null;
+        this._lastClick = null;
+        this._doubleClick = null;
+        this._prefs = null;
     }
 
     disable() {
         this._enabled = false;
+        if (this._scrollId || this._grabBeginId || this._grabEndId || this._prefs)
+            this._disableWayland();
         if (this._mediaRemovedId)
             this._mediaSource.disconnect(this._mediaRemovedId);
         this._mediaRemovedId = 0;

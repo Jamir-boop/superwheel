@@ -4,7 +4,7 @@ HELPER := superwheel-helper
 WINDOW_HELPER := superwheel-window-helper
 WINDOW_AUTOSTART := superwheel-window-helper.desktop
 
-.PHONY: check check-window-actions configure-window-actions pack install install-window-actions install-all clean
+.PHONY: check check-wayland check-window-actions configure-window-actions pack install install-window-actions install-all clean
 
 $(HELPER): helper.c
 	$(CC) -O2 -Wall -Wextra -o $@ $< $$(pkg-config --cflags --libs x11)
@@ -19,8 +19,12 @@ check: $(HELPER)
 	node --check prefs.js
 	node tests/media-lifecycle.cjs
 	node tests/window-menu.cjs
+	node tests/wayland-logic.cjs
 	@task_test=$$(mktemp); trap 'rm -f "$$task_test"' EXIT; \
 		$(CC) -O2 -Wall -Wextra -o "$$task_test" tests/helper-lifecycle.c && "$$task_test"
+
+check-wayland:
+	sh tests/wayland-session.sh
 
 check-window-actions: $(WINDOW_HELPER)
 	./$(WINDOW_HELPER) --check

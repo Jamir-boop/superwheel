@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=Superwheel Window Actions
-Comment=Map Super mouse buttons to window actions
+Comment=Map Super mouse buttons to window actions (X11 only)
 Exec=superwheel-window-helper
 OnlyShowIn=GNOME;
 X-GNOME-Autostart-enabled=true
