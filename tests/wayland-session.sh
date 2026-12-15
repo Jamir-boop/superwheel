@@ -17,7 +17,7 @@ pid=
 
 cleanup() {
     [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
-    rm -rf -- "$tmp"
+    rm -rf -- "${tmp:?}"
 }
 trap cleanup EXIT INT TERM
 
@@ -52,6 +52,26 @@ context.objects = [
 open(sys.argv[1], 'w').write(s)
 PY
 
+# Shell's built-in test windows do not report client button events.
+cat > "$tmp/client.js" <<'JS'
+imports.gi.versions.Gtk = '3.0';
+const {Gtk, Gdk} = imports.gi;
+Gtk.init(null);
+for (let i = 0; i < 5; i++) {
+    const window = new Gtk.Window({default_width: 640, default_height: 480});
+    window.add_events(Gdk.EventMask.BUTTON_PRESS_MASK);
+    window.connect('button-press-event', (_window, event) => {
+        if (event.get_event_type() === Gdk.EventType.BUTTON_PRESS)
+            print(`SW-CLIENT button ${event.get_button()[1]}`);
+        return true;
+    });
+    window.connect('notify::is-active', () =>
+        print(`SW-CLIENT focus ${i} ${window.is_active}`));
+    window.show_all();
+}
+Gtk.main();
+JS
+
 cat > "$tmp/run.sh" <<EOF
 #!/bin/sh
 export HOME="$tmp/home"
@@ -59,13 +79,13 @@ export XDG_CONFIG_HOME="$tmp/config"
 export XDG_DATA_HOME="$tmp/data"
 export XDG_CACHE_HOME="$tmp/cache"
 export XDG_RUNTIME_DIR="$tmp/runtime"
+export SW_CLIENT="$tmp/client.js"
 export GNOME_SHELL_SESSION_MODE=user
 export PIPEWIRE_DEBUG=0
 export PULSE_SERVER=unix:"$tmp/runtime/pulse/native"
-# Reset the mouse-button prefs in the disposable dconf so the saved value is
-# GNOME's default, not a leftover from an earlier run.
-dconf reset /org/gnome/desktop/wm/preferences/mouse-button-modifier 2>/dev/null || true
-dconf reset /org/gnome/desktop/wm/preferences/resize-with-right-button 2>/dev/null || true
+# Start with different values so disable must restore both preferences.
+gsettings set org.gnome.desktop.wm.preferences mouse-button-modifier '<Alt>'
+gsettings set org.gnome.desktop.wm.preferences resize-with-right-button true
 pipewire -c "$tmp/pipewire.conf" >"$tmp/pipewire.log" 2>&1 &
 pw=\$!
 pipewire-pulse >"$tmp/pulse.log" 2>&1 &
@@ -96,7 +116,7 @@ done
 wait "$pid" || status=$?
 pid=
 
-grep 'SW-TEST' "$tmp/shell.log" || true
+grep -E 'SW-TEST|SW-CLIENT' "$tmp/shell.log" || true
 if grep -q 'SW-TEST FAIL\|Script failed' "$tmp/shell.log" || \
    [ "${status:-0}" -ne 0 ]; then
     echo "--- shell log ---"
@@ -106,6 +126,17 @@ fi
 if ! grep -q 'SW-TEST done failures=0' "$tmp/shell.log"; then
     echo "--- shell log ---"
     cat "$tmp/shell.log"
+    exit 1
+fi
+if ! awk '
+    /SW-TEST focus start/ { watch = 1 }
+    /SW-TEST focus end/ { watch = 0 }
+    /^SW-CLIENT focus / { logged++; if (watch && $4 == "false") lost++ }
+    /SW-TEST plain click/ { plain = 1 }
+    /^SW-CLIENT button / { presses++; if (plain && $3 == 2) middle++ }
+    END { exit !(logged && !lost && presses == 1 && middle == 1) }
+' "$tmp/shell.log"; then
+    echo 'Expected no focus loss and only the plain middle click in the client'
     exit 1
 fi
 echo "Wayland session checks passed"

@@ -195,6 +195,29 @@ export default class SuperwheelExtension extends Extension {
         this._press = null;
         this._lastClick = null;
         this._doubleClick = null;
+        this._buttonActor = new Clutter.Actor({reactive: true, visible: false});
+        global.top_window_group.add_child(this._buttonActor);
+        this._buttonActor.connect('button-press-event', (_actor, event) =>
+            this._onButtonPress(event));
+        this._buttonActor.connect('button-release-event', () => Clutter.EVENT_STOP);
+        this._buttonActor.connect('scroll-event', (_actor, event) => this._onScroll(event));
+
+        // Wayland does not send application key events to the stage.
+        const seat = global.stage.context.get_backend().get_default_seat();
+        this._modifierTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 16, () => {
+            const [, point, mask] = seat.query_state(seat.get_pointer(), null);
+            const window = this._buttonWindow(point.x, point.y, mask);
+            if (window) {
+                // A stage grab would also remove keyboard focus from the client.
+                const frame = window.get_frame_rect();
+                this._buttonActor.set_position(frame.x, frame.y);
+                this._buttonActor.set_size(frame.width, frame.height);
+                this._buttonActor.show();
+            } else {
+                this._buttonActor.hide();
+            }
+            return GLib.SOURCE_CONTINUE;
+        });
         this._grabBeginId = global.display.connect('grab-op-begin',
             (_display, window, op) => {
                 if (this._enabled)
@@ -211,6 +234,57 @@ export default class SuperwheelExtension extends Extension {
                     return Clutter.EVENT_PROPAGATE;
                 return Clutter.EVENT_STOP;
             });
+    }
+
+    _buttonWindow(x, y, mask) {
+        const modifiers = global.display.compositor_modifiers;
+        if (!modifiers || (mask & modifiers) !== modifiers ||
+            Main.modalCount !== 0 || Main.sessionMode.isLocked)
+            return null;
+
+        for (const actor of global.get_window_actors().reverse()) {
+            if (!actor.mapped)
+                continue;
+            const window = actor.meta_window;
+            const frame = window.get_frame_rect();
+            if (x < frame.x || x >= frame.x + frame.width ||
+                y < frame.y || y >= frame.y + frame.height)
+                continue;
+            if (window.is_override_redirect() ||
+                ![Meta.WindowType.NORMAL, Meta.WindowType.DIALOG,
+                    Meta.WindowType.MODAL_DIALOG].includes(window.get_window_type()))
+                return null;
+            return window;
+        }
+        return null;
+    }
+
+    _onButtonPress(event) {
+        const [x, y] = event.get_coords();
+        const window = this._buttonWindow(x, y, event.get_state());
+        if (!window)
+            return Clutter.EVENT_STOP;
+
+        const time = event.get_time();
+        const button = event.get_button();
+        if (button === Clutter.BUTTON_MIDDLE) {
+            window.delete(time);
+        } else if (button === Clutter.BUTTON_PRIMARY || button === Clutter.BUTTON_SECONDARY) {
+            this._buttonActor.hide();
+            window.focus(time);
+            window.raise();
+            if (button === Clutter.BUTTON_PRIMARY) {
+                window.begin_grab_op(Meta.GrabOp.MOVING_UNCONSTRAINED,
+                    event.get_device(), event.get_event_sequence(), time, null);
+            } else {
+                Main.wm._windowMenuManager.showWindowMenuForWindow(window,
+                    Meta.WindowMenuType.WM, {x, y, width: 0, height: 0});
+            }
+        } else {
+            return Clutter.EVENT_STOP;
+        }
+        this._suppressOverlayKey();
+        return Clutter.EVENT_STOP;
     }
 
     _onScroll(event) {
@@ -289,6 +363,11 @@ export default class SuperwheelExtension extends Extension {
     }
 
     _disableWayland() {
+        if (this._modifierTimer)
+            GLib.Source.remove(this._modifierTimer);
+        this._modifierTimer = 0;
+        this._buttonActor?.destroy();
+        this._buttonActor = null;
         if (this._scrollId)
             global.stage.disconnect(this._scrollId);
         if (this._grabBeginId)

@@ -17,7 +17,6 @@ import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
-import * as Scripting from 'resource:///org/gnome/shell/ui/scripting.js';
 
 const UUID = 'superwheel@jamir-boop.github.io';
 const KEY_SUPER = 125; // KEY_LEFTMETA
@@ -145,8 +144,14 @@ async function volumeTests() {
         `before=${panel} after=${sinkVolume()}`);
 }
 
+function pointerOnButtonActor() {
+    const seat = global.stage.context.get_backend().get_default_seat();
+    return !global.stage.get_grab_actor() &&
+        global.stage.get_device_actor(seat.get_pointer(), null) === extension()._buttonActor;
+}
+
 async function windowTests() {
-    const [first, second] = normalWindows();
+    const [first, second, third, fourth, fifth] = normalWindows();
     first.move_frame(true, 40, 40);
     second.move_frame(true, 300, 300);
     second.activate(global.get_current_time());
@@ -155,8 +160,21 @@ async function windowTests() {
     check('pointer is over the test window',
         global.display.focus_window === second);
 
-    // Super+left drag moves the window.
     await movePointerToWindow(second);
+    const volume = sinkVolume();
+    console.log('SW-TEST focus start');
+    injectKey(true);
+    await sleep(250);
+    check('stationary pointer switches to the actor without a grab', pointerOnButtonActor());
+    injectWheel(Clutter.ScrollDirection.UP);
+    await sleep(100);
+    injectKey(false);
+    await sleep(200);
+    console.log('SW-TEST focus end');
+    check('Super+wheel works over a window', sinkVolume() > volume);
+    check('releasing Super hides the actor', !extension()._buttonActor.mapped);
+
+    // Super+left drag moves the window.
     const startX = second.get_frame_rect().x;
     injectKey(true);
     await sleep(60);
@@ -215,6 +233,7 @@ async function windowTests() {
     await movePointerToWindow(second);
     injectKey(true);
     await sleep(60);
+    check('pointer actor before Super+right', pointerOnButtonActor());
     injectButton(Clutter.BUTTON_SECONDARY, true);
     await sleep(100);
     injectButton(Clutter.BUTTON_SECONDARY, false);
@@ -226,51 +245,66 @@ async function windowTests() {
     menu?.close();
     await sleep(300);
 
-    // Super+middle closes the window. Click in the outer thirds: mutter's
-    // resize grab covers all but the centre ninth of a window.
-    await hideOverview();
-    await sleep(300);
-    const mf = second.get_frame_rect();
-    injectMotion(mf.x + Math.round(mf.width / 4),
-        mf.y + Math.round(mf.height / 2));
-    await sleep(150);
-    injectKey(true);
-    await sleep(60);
+    for (const [window, position] of [[second, 'center'], [third, 'maximized'],
+        [fourth, 'edge'], [fifth, 'fullscreen']]) {
+        if (position === 'center') {
+            first.move_frame(true, 1200, 40);
+            first.activate(global.get_current_time());
+        } else {
+            window.activate(global.get_current_time());
+        }
+        if (position === 'maximized') {
+            window.maximize(Meta.MaximizeFlags.BOTH);
+            check('window is maximized', await waitFor(() =>
+                window.get_maximized() === Meta.MaximizeFlags.BOTH));
+        } else if (position === 'fullscreen') {
+            window.make_fullscreen();
+            check('window is fullscreen', await waitFor(() => window.is_fullscreen()));
+        }
+        await sleep(400);
+        const frame = window.get_frame_rect();
+        injectMotion(frame.x + (position === 'edge' ? 15 : frame.width / 2),
+            frame.y + frame.height / 2);
+        await sleep(150);
+        if (position === 'center') {
+            check('another window has focus', global.display.focus_window === first);
+            console.log('SW-TEST focus start');
+        }
+        injectKey(true);
+        await sleep(60);
+        check(`pointer actor at ${position}`,
+            pointerOnButtonActor());
+        injectButton(Clutter.BUTTON_MIDDLE, true);
+        await sleep(100);
+        injectButton(Clutter.BUTTON_MIDDLE, false);
+        await sleep(60);
+        injectKey(false);
+        check(`Super+middle closes the window (${position})`,
+            await waitFor(() => !normalWindows().includes(window)));
+        if (position === 'center') {
+            await sleep(300);
+            console.log('SW-TEST focus end');
+            check('other window keeps focus', global.display.focus_window === first);
+        }
+    }
+
+    await sleep(400);
+    await movePointerToWindow(first);
+    console.log('SW-TEST plain click');
     injectButton(Clutter.BUTTON_MIDDLE, true);
     await sleep(100);
     injectButton(Clutter.BUTTON_MIDDLE, false);
-    await sleep(60);
-    injectKey(false);
-    check('Super+middle closes the window',
-        await waitFor(() => !normalWindows().includes(second), 3000),
-        'window is still open');
+    await sleep(200);
+    check('plain middle click leaves the window open', normalWindows().includes(first));
 }
 
 export async function run() {
     console.log('SW-TEST starting');
 
-    // The shell enables extensions from dconf before this script runs, with
-    // a saved value that may be a leftover. Reset both keys to the schema
-    // defaults, then enable so the extension saves and later restores them.
     const wmPrefs = new Gio.Settings({schema_id: 'org.gnome.desktop.wm.preferences'});
     Main.extensionManager.enableExtension(UUID);
     await Main.extensionManager._enableAllExtensions();
     await waitFor(() => extension() !== null, 5000);
-    const first = extension();
-    first?.disable();
-    await sleep(300);
-    wmPrefs.reset('mouse-button-modifier');
-    wmPrefs.reset('resize-with-right-button');
-    await sleep(300);
-    if (first) {
-        first.enable();
-        await sleep(300);
-    } else {
-        Main.extensionManager.enableExtension(UUID);
-        await Main.extensionManager._enableAllExtensions();
-        await waitFor(() => extension() !== null, 5000);
-    }
-
     const ext = extension();
     check('extension is enabled on Wayland', ext !== null);
     if (!ext)
@@ -294,26 +328,32 @@ export async function run() {
 
     await volumeTests();
 
-    await Scripting.createTestWindow({width: 640, height: 480});
-    await Scripting.createTestWindow({width: 640, height: 480});
-    await Scripting.waitTestWindows();
-    await sleep(300);
-    check('two test windows exist', normalWindows().length === 2,
-        `count=${normalWindows().length}`);
-    if (normalWindows().length < 2)
+    const client = Gio.Subprocess.new(['gjs', GLib.getenv('SW_CLIENT')],
+        Gio.SubprocessFlags.NONE);
+    check('five test windows exist', await waitFor(() => normalWindows().length === 5));
+    if (normalWindows().length !== 5) {
+        client.force_exit();
         return;
-
+    }
+    await sleep(300);
     await windowTests();
 
-    await Scripting.destroyTestWindows();
-
-    // Disabling restores the saved preferences.
+    injectKey(true);
+    await sleep(100);
+    check('actor active before disable', ext._buttonActor.mapped);
+    let destroyed = false;
+    ext._buttonActor.connect('destroy', () => { destroyed = true; });
+    const timer = ext._modifierTimer;
     ext.disable();
+    check('disable removes grab, actor and timer', !global.stage.get_grab_actor() &&
+        destroyed && !GLib.MainContext.default().find_source_by_id(timer));
+    injectKey(false);
+    client.force_exit();
     check('disabling restores the mouse modifier',
-        wmPrefs.get_string('mouse-button-modifier') === '<Super>',
+        wmPrefs.get_string('mouse-button-modifier') === '<Alt>',
         wmPrefs.get_string('mouse-button-modifier'));
     check('disabling restores right-button resize',
-        wmPrefs.get_boolean('resize-with-right-button') === false);
+        wmPrefs.get_boolean('resize-with-right-button'));
 }
 
 export function finish() {
