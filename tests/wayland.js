@@ -114,6 +114,15 @@ async function volumeTests() {
     const step = Math.round(control.get_vol_max_norm() *
         ext._settings.get_uint('volume-step') / 100);
 
+    // WirePlumber sets the null sink to 40% only after it starts, which can be
+    // after this script. Start from 50%, so that the wheel can always raise it.
+    const sink = control.get_default_sink();
+    if (sink) {
+        sink.volume = Math.round(control.get_vol_max_norm() / 2);
+        sink.push_volume();
+        await sleep(500);
+    }
+
     const start = sinkVolume();
     check('default sink is available', start >= 0, `volume=${start}`);
 
@@ -163,13 +172,15 @@ async function windowTests() {
     await movePointerToWindow(second);
     const volume = sinkVolume();
     console.log('SW-TEST focus start');
+    console.log('SW-TEST crossing start');
     injectKey(true);
     await sleep(250);
     check('stationary pointer switches to the actor without a grab', pointerOnButtonActor());
     injectWheel(Clutter.ScrollDirection.UP);
-    await sleep(100);
+    await sleep(700);
     injectKey(false);
-    await sleep(200);
+    await sleep(300);
+    console.log('SW-TEST crossing end');
     console.log('SW-TEST focus end');
     check('Super+wheel works over a window', sinkVolume() > volume);
     check('releasing Super hides the actor', !extension()._buttonActor.mapped);
@@ -296,6 +307,112 @@ async function windowTests() {
     injectButton(Clutter.BUTTON_MIDDLE, false);
     await sleep(200);
     check('plain middle click leaves the window open', normalWindows().includes(first));
+    return first;
+}
+
+function windowByTitle(title) {
+    return global.display.list_all_windows().find(w => w.get_title() === title);
+}
+
+// The window that a plain click at this point would reach.
+function windowAt(x, y) {
+    let actor = global.stage.get_actor_at_pos(Clutter.PickMode.REACTIVE, x, y);
+    while (actor && !(actor instanceof Meta.WindowActor))
+        actor = actor.get_parent();
+    return actor?.get_meta_window();
+}
+
+async function clickButton(button) {
+    injectButton(button, true);
+    await sleep(100);
+    injectButton(button, false);
+    await sleep(60);
+}
+
+// The target is the window that a plain click would reach, so a window above
+// the target takes over when the pointer moves onto it while Super is held.
+async function overlapTests(below) {
+    const ext = extension();
+    const above = windowByTitle('sw-above');
+    below.move_frame(true, 200, 200);
+    above.move_frame(true, 600, 400);
+    windowByTitle('sw-below').move_frame(true, 1250, 560);
+    windowByTitle('sw-overlay').move_frame(true, 1500, 40);
+    above.activate(global.get_current_time());
+    await hideOverview();
+    await sleep(400);
+
+    injectMotion(250, 250);
+    await sleep(150);
+    injectKey(true);
+    await sleep(100);
+    check('overlap: the target is the window under the pointer',
+        ext._buttonTarget === below && pointerOnButtonActor());
+
+    console.log('SW-TEST focus start');
+    injectMotion(700, 500);
+    await sleep(150);
+    check('overlap: the target moves to the window above',
+        ext._buttonTarget === above && pointerOnButtonActor());
+    injectMotion(250, 250);
+    await sleep(150);
+    check('overlap: the target moves back to the window below',
+        ext._buttonTarget === below && pointerOnButtonActor());
+    injectMotion(700, 500);
+    await sleep(150);
+    console.log('SW-TEST focus end');
+
+    await clickButton(Clutter.BUTTON_MIDDLE);
+    check('overlap: Super+middle closes the window above',
+        await waitFor(() => !windowByTitle('sw-above')));
+    check('overlap: the window below stays open', normalWindows().includes(below));
+    check('overlap: the window below becomes the target',
+        await waitFor(() => ext._buttonTarget === below && pointerOnButtonActor()));
+    injectKey(false);
+    await sleep(300);
+}
+
+// An always-above window with an empty input region passes clicks through, so
+// the target is the window below it.
+async function clickThroughTests(parked) {
+    const ext = extension();
+    const below = windowByTitle('sw-below');
+    const overlay = windowByTitle('sw-overlay');
+    parked.move_frame(true, 1250, 100);
+    below.move_frame(true, 200, 200);
+    below.activate(global.get_current_time());
+    overlay.make_above();
+    overlay.move_frame(true, 300, 250);
+    await hideOverview();
+    await sleep(400);
+
+    injectMotion(500, 400);
+    await sleep(150);
+    check('click-through: a plain click would reach the window below',
+        overlay.is_above() && windowAt(500, 400) === below);
+    injectKey(true);
+    await sleep(100);
+    check('click-through: the target is the window below the overlay',
+        ext._buttonTarget === below && pointerOnButtonActor());
+
+    const startX = below.get_frame_rect().x;
+    const overlayX = overlay.get_frame_rect().x;
+    injectButton(Clutter.BUTTON_PRIMARY, true);
+    await sleep(150);
+    injectMotion(600, 450);
+    await sleep(150);
+    injectButton(Clutter.BUTTON_PRIMARY, false);
+    await sleep(300);
+    check('click-through: Super+left drag moves the window below',
+        below.get_frame_rect().x > startX && overlay.get_frame_rect().x === overlayX,
+        `below=${startX}>${below.get_frame_rect().x} overlay=${overlay.get_frame_rect().x}`);
+
+    await clickButton(Clutter.BUTTON_MIDDLE);
+    check('click-through: Super+middle closes the window below',
+        await waitFor(() => !windowByTitle('sw-below')));
+    check('click-through: the overlay stays open', windowByTitle('sw-overlay') !== undefined);
+    injectKey(false);
+    await sleep(300);
 }
 
 export async function run() {
@@ -336,8 +453,21 @@ export async function run() {
         return;
     }
     await sleep(300);
-    await windowTests();
+    const first = await windowTests();
 
+    const extra = Gio.Subprocess.new(['gjs', GLib.getenv('SW_CLIENT'), 'extra'],
+        Gio.SubprocessFlags.NONE);
+    const extraTitles = ['sw-above', 'sw-below', 'sw-overlay'];
+    check('extra test windows exist',
+        await waitFor(() => extraTitles.every(windowByTitle)));
+    await sleep(500);
+    if (extraTitles.every(windowByTitle)) {
+        await overlapTests(first);
+        await clickThroughTests(first);
+    }
+    extra.force_exit();
+
+    await movePointerToWindow(first);
     injectKey(true);
     await sleep(100);
     check('actor active before disable', ext._buttonActor.mapped);

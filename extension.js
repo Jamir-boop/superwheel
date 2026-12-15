@@ -34,6 +34,23 @@ function isDoubleClick(first, next) {
         Math.abs(next.y - first.y) <= DRAG_THRESHOLD;
 }
 
+function isSuperHeld(mask) {
+    const modifiers = global.display.compositor_modifiers;
+    return modifiers > 0 && (mask & modifiers) === modifiers;
+}
+
+// The normal window that owns a picked actor. Popups, menus, docks, the
+// desktop and Shell UI are not targets.
+function targetWindow(actor) {
+    while (actor && !(actor instanceof Meta.WindowActor))
+        actor = actor.get_parent();
+    const window = actor?.get_meta_window();
+    if (!window || window.is_override_redirect())
+        return null;
+    return [Meta.WindowType.NORMAL, Meta.WindowType.DIALOG,
+        Meta.WindowType.MODAL_DIALOG].includes(window.get_window_type()) ? window : null;
+}
+
 const HIDDEN_WINDOW_MENU_ACTIONS = new Set([
     'Move',
     'Resize',
@@ -196,26 +213,19 @@ export default class SuperwheelExtension extends Extension {
         this._lastClick = null;
         this._doubleClick = null;
         this._buttonActor = new Clutter.Actor({reactive: true, visible: false});
-        global.top_window_group.add_child(this._buttonActor);
+        this._buttonTarget = null;
+        // In window_group, so it can sit right above one window. Shell's
+        // TilePreview does the same. top_window_group must hold only windows.
+        global.window_group.add_child(this._buttonActor);
         this._buttonActor.connect('button-press-event', (_actor, event) =>
             this._onButtonPress(event));
         this._buttonActor.connect('button-release-event', () => Clutter.EVENT_STOP);
-        this._buttonActor.connect('scroll-event', (_actor, event) => this._onScroll(event));
 
         // Wayland does not send application key events to the stage.
         const seat = global.stage.context.get_backend().get_default_seat();
         this._modifierTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 16, () => {
             const [, point, mask] = seat.query_state(seat.get_pointer(), null);
-            const window = this._buttonWindow(point.x, point.y, mask);
-            if (window) {
-                // A stage grab would also remove keyboard focus from the client.
-                const frame = window.get_frame_rect();
-                this._buttonActor.set_position(frame.x, frame.y);
-                this._buttonActor.set_size(frame.width, frame.height);
-                this._buttonActor.show();
-            } else {
-                this._buttonActor.hide();
-            }
+            this._syncButtonActor(point.x, point.y, mask);
             return GLib.SOURCE_CONTINUE;
         });
         this._grabBeginId = global.display.connect('grab-op-begin',
@@ -236,33 +246,40 @@ export default class SuperwheelExtension extends Extension {
             });
     }
 
-    _buttonWindow(x, y, mask) {
-        const modifiers = global.display.compositor_modifiers;
-        if (!modifiers || (mask & modifiers) !== modifiers ||
-            Main.modalCount !== 0 || Main.sessionMode.isLocked)
-            return null;
-
-        for (const actor of global.get_window_actors().reverse()) {
-            if (!actor.mapped)
-                continue;
-            const window = actor.meta_window;
-            const frame = window.get_frame_rect();
-            if (x < frame.x || x >= frame.x + frame.width ||
-                y < frame.y || y >= frame.y + frame.height)
-                continue;
-            if (window.is_override_redirect() ||
-                ![Meta.WindowType.NORMAL, Meta.WindowType.DIALOG,
-                    Meta.WindowType.MODAL_DIALOG].includes(window.get_window_type()))
-                return null;
-            return window;
+    // While Super is held, a transparent actor takes the pointer from the
+    // window that a click would reach, so the client never sees the click.
+    // A stage grab would also take the keyboard focus from the client.
+    _syncButtonActor(x, y, mask) {
+        let window = null;
+        if (isSuperHeld(mask) && Main.modalCount === 0 && !Main.sessionMode.isLocked) {
+            // The actor sits right above its window. A pick that lands on it
+            // is still that window; any other pick is a new target. This
+            // follows input regions, as mutter does: a click-through window
+            // above the target is not picked.
+            const picked = global.stage.get_actor_at_pos(Clutter.PickMode.REACTIVE, x, y);
+            window = picked === this._buttonActor ? this._buttonTarget : targetWindow(picked);
         }
-        return null;
+
+        const windowActor = window?.get_compositor_private();
+        if (!windowActor?.mapped) {
+            this._buttonActor.hide();
+            this._buttonTarget = null;
+            return;
+        }
+
+        const rect = window.get_buffer_rect();
+        this._buttonActor.set_position(rect.x, rect.y);
+        this._buttonActor.set_size(rect.width, rect.height);
+        if (this._buttonActor.get_previous_sibling() !== windowActor)
+            global.window_group.set_child_above_sibling(this._buttonActor, windowActor);
+        this._buttonActor.show();
+        this._buttonTarget = window;
     }
 
     _onButtonPress(event) {
-        const [x, y] = event.get_coords();
-        const window = this._buttonWindow(x, y, event.get_state());
-        if (!window)
+        // The poll can lag: the window may be gone or Super released.
+        const window = this._buttonTarget;
+        if (!window?.get_compositor_private() || !isSuperHeld(event.get_state()))
             return Clutter.EVENT_STOP;
 
         const time = event.get_time();
@@ -277,6 +294,7 @@ export default class SuperwheelExtension extends Extension {
                 window.begin_grab_op(Meta.GrabOp.MOVING_UNCONSTRAINED,
                     event.get_device(), event.get_event_sequence(), time, null);
             } else {
+                const [x, y] = event.get_coords();
                 Main.wm._windowMenuManager.showWindowMenuForWindow(window,
                     Meta.WindowMenuType.WM, {x, y, width: 0, height: 0});
             }
@@ -288,8 +306,7 @@ export default class SuperwheelExtension extends Extension {
     }
 
     _onScroll(event) {
-        const modifiers = global.display.compositor_modifiers;
-        if (!modifiers || (event.get_state() & modifiers) !== modifiers)
+        if (!isSuperHeld(event.get_state()))
             return false;
 
         let direction = 0;
@@ -318,8 +335,7 @@ export default class SuperwheelExtension extends Extension {
 
         /* Ignore border and titlebar grabs; act only on Super+button grabs. */
         const [x, y, mask] = global.get_pointer();
-        const modifiers = global.display.compositor_modifiers;
-        if (!modifiers || (mask & modifiers) !== modifiers)
+        if (!isSuperHeld(mask))
             return;
 
         /* With Super held, a resize grab comes only from Super+middle
@@ -368,6 +384,7 @@ export default class SuperwheelExtension extends Extension {
         this._modifierTimer = 0;
         this._buttonActor?.destroy();
         this._buttonActor = null;
+        this._buttonTarget = null;
         if (this._scrollId)
             global.stage.disconnect(this._scrollId);
         if (this._grabBeginId)

@@ -52,22 +52,51 @@ context.objects = [
 open(sys.argv[1], 'w').write(s)
 PY
 
-# Shell's built-in test windows do not report client button events.
+# Shell's built-in test windows do not report client input events. This
+# client logs every button press, focus change and pointer crossing it
+# receives. With the argument "extra" it opens two more windows and a
+# click-through overlay.
 cat > "$tmp/client.js" <<'JS'
 imports.gi.versions.Gtk = '3.0';
 const {Gtk, Gdk} = imports.gi;
+const cairo = imports.cairo;
 Gtk.init(null);
-for (let i = 0; i < 5; i++) {
-    const window = new Gtk.Window({default_width: 640, default_height: 480});
-    window.add_events(Gdk.EventMask.BUTTON_PRESS_MASK);
+
+function open(name, overlay = false) {
+    const window = new Gtk.Window({
+        title: name, decorated: !overlay,
+        default_width: overlay ? 400 : 640, default_height: overlay ? 300 : 480,
+    });
+    window.add_events(Gdk.EventMask.BUTTON_PRESS_MASK |
+        Gdk.EventMask.ENTER_NOTIFY_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK);
     window.connect('button-press-event', (_window, event) => {
         if (event.get_event_type() === Gdk.EventType.BUTTON_PRESS)
             print(`SW-CLIENT button ${event.get_button()[1]}`);
         return true;
     });
-    window.connect('notify::is-active', () =>
-        print(`SW-CLIENT focus ${i} ${window.is_active}`));
+    if (!overlay) {
+        window.connect('notify::is-active', () =>
+            print(`SW-CLIENT focus ${name} ${window.is_active}`));
+        for (const crossing of ['enter', 'leave']) {
+            window.connect(`${crossing}-notify-event`, () => {
+                print(`SW-CLIENT crossing ${name} ${crossing}`);
+                return false;
+            });
+        }
+    }
     window.show_all();
+    // An empty input region: clicks go to the window below.
+    if (overlay)
+        window.input_shape_combine_region(new cairo.Region());
+}
+
+if (ARGV[0] === 'extra') {
+    open('sw-above');
+    open('sw-below');
+    open('sw-overlay', true);
+} else {
+    for (let i = 0; i < 5; i++)
+        open(`sw-${i}`);
 }
 Gtk.main();
 JS
@@ -117,7 +146,7 @@ wait "$pid" || status=$?
 pid=
 
 grep -E 'SW-TEST|SW-CLIENT' "$tmp/shell.log" || true
-if grep -q 'SW-TEST FAIL\|Script failed' "$tmp/shell.log" || \
+if grep -q 'SW-TEST FAIL\|Script failed\|JS ERROR' "$tmp/shell.log" || \
    [ "${status:-0}" -ne 0 ]; then
     echo "--- shell log ---"
     cat "$tmp/shell.log"
@@ -128,15 +157,21 @@ if ! grep -q 'SW-TEST done failures=0' "$tmp/shell.log"; then
     cat "$tmp/shell.log"
     exit 1
 fi
+# The client must keep its keyboard focus while Super is held, see one pointer
+# leave and one enter around a stationary hold (no churn), and get no button
+# press except the plain middle click.
 if ! awk '
     /SW-TEST focus start/ { watch = 1 }
     /SW-TEST focus end/ { watch = 0 }
     /^SW-CLIENT focus / { logged++; if (watch && $4 == "false") lost++ }
+    /SW-TEST crossing start/ { crossing = 1; events = "" }
+    /SW-TEST crossing end/ { crossing = 0; holds++; if (events != " leave enter") churn++ }
+    /^SW-CLIENT crossing / { if (crossing) events = events " " $4 }
     /SW-TEST plain click/ { plain = 1 }
     /^SW-CLIENT button / { presses++; if (plain && $3 == 2) middle++ }
-    END { exit !(logged && !lost && presses == 1 && middle == 1) }
+    END { exit !(logged && !lost && holds == 1 && !churn && presses == 1 && middle == 1) }
 ' "$tmp/shell.log"; then
-    echo 'Expected no focus loss and only the plain middle click in the client'
+    echo 'Expected no focus loss, no pointer churn and only the plain middle click in the client'
     exit 1
 fi
 echo "Wayland session checks passed"

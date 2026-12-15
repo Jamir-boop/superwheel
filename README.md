@@ -24,14 +24,21 @@ GNOME 48 on Wayland and X11 is supported.
 
 ## How Wayland works
 
-On Wayland the extension runs everything inside GNOME Shell. It sets
-`org.gnome.desktop.wm.preferences mouse-button-modifier` to `<Super>` and
-`resize-with-right-button` to `false` while it is enabled, and restores the
-previous values when it is disabled. Mutter then consumes Super+scroll, Super+
-left drag, Super+right menu, and the corner thirds of Super+middle before the
-focused client sees them; the extension handles the rest on mutter's
-`grab-op-begin`/`grab-op-end` signals. Super+middle over the centre ninth of a
-window does nothing, because that press does not start mutter's resize grab.
+On Wayland the extension runs everything inside GNOME Shell. While Super is
+held, a transparent actor takes the pointer from the window that a click would
+reach. The client never sees the click, and it keeps the keyboard focus. The
+extension then closes the window, moves it, or opens its window menu. The target
+follows the input regions as mutter does, so a click-through overlay window
+above the target is skipped. Wayland sends no key events to the stage, so a
+16 ms timer polls the Super state.
+
+The extension also sets `org.gnome.desktop.wm.preferences mouse-button-modifier`
+to `<Super>` and `resize-with-right-button` to `false` while it is enabled, and
+restores the previous values when it is disabled. This is the fallback for a
+click that comes before the first poll. Mutter then starts its own grab, and the
+extension handles it on the `grab-op-begin`/`grab-op-end` signals. In that case
+Super+middle closes only a resizable window, and not at its centre ninth. The
+Super+double-click detection uses the same signals.
 
 On X11 the extension keeps its original design: a tiny persistent
 `superwheel-helper` captures the wheel on the root window, and the optional
@@ -90,9 +97,11 @@ gsettings reset org.gnome.desktop.wm.preferences resize-with-right-button
 runs `tests/wayland-session.sh`: it starts a disposable headless GNOME Shell on
 Wayland with a private PipeWire null sink, injects Super+wheel and Super+click
 with Clutter virtual devices, and checks the volume, the OSD, the four window
-actions, that the X11 helper does not start, and that disabling restores the
-saved settings. It uses `systemd-run --user --scope -p MemoryMax=4G` and does not
-touch the live session.
+actions, that the client gets no Super click and keeps its keyboard focus, that
+a click-through overlay is skipped, that the X11 helper does not start, and that
+disabling removes the actor and restores the saved settings. It uses
+`systemd-run --user --scope -p MemoryMax=4G` and does not touch the live
+session.
 
 ## License
 
